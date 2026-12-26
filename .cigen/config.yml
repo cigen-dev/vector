@@ -1,0 +1,220 @@
+# vector's pull request test suite (test.yml and unit-tests.yml) as one cigen workflow.
+provider: github
+
+templates:
+  # test.yml's workflow env, for every job.
+  suite:
+    env:
+      CONTAINER_TOOL: docker
+      DD_ENV: ci
+      VECTOR_LOG: vector=debug
+      VERBOSE: 'true'
+      CI: 'true'
+      PROFILE: debug
+  rust:
+    env:
+      RUST_BACKTRACE: full
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+    inputs: &rust
+      - '*.rs'
+      - Cargo.toml
+      - /Cargo.lock
+      - /.cargo
+      - /build.rs
+      - /proto
+      - /lib
+      - /src
+      - /benches
+      - /tests
+      - /Makefile
+      - /scripts/environment
+
+commands:
+  # The tools the setup action's prepare.sh installs, by its module names.
+  prepare:
+    parameters:
+      tools: { type: string }
+    steps:
+      - name: Install tools
+        # refused: prepare.sh writes $GITHUB_PATH and $GITHUB_ENV (it is the tool installer)
+        trust_inputs: installs pinned tools from scripts/environment, which every job's inputs hold
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./scripts/environment/prepare.sh --modules=<< parameters.tools >>
+
+workflows:
+  ci:
+    skip: planner
+    runs_on: ubuntu-24.04
+    github:
+      on:
+        push: { branches: [cigen] }
+        pull_request: {}
+        merge_group: { types: [checks_requested] }
+      permissions: { contents: read }
+      concurrency:
+        group: ${{ github.workflow }}-${{ github.ref }}
+        cancel-in-progress: true
+    jobs:
+      check-fmt:
+        extends: [suite, rust]
+        modules: [rust]
+        # vdev check fmt runs rustfmt, prettier on YAML, JSON, JS and TS, and a style check (final newline,
+        # CRLF, trailing spaces) on every tracked file but images and a few binary formats
+        inputs:
+          include: ['**']
+          exclude: ['*.png', '*.svg', '*.gif', '*.ico', '*.html', '*.desc', '*.avsc', '*.avro', '*.pb']
+        steps:
+          - modules: all
+          - prepare: { tools: prettier }
+          - run: make check-fmt
+
+      check-actionlint:
+        extends: suite
+        inputs: [/.github/workflows, /.github/actions, /.github/actionlint.yaml, /Makefile, /scripts/environment]
+        toolchains: [node] # actionlint from scripts/environment/npm-tools
+        steps:
+          - prepare: { tools: actionlint }
+          - run: make check-actionlint
+
+      check-clippy:
+        extends: [suite, rust]
+        modules: [rust]
+        steps:
+          - modules: all
+          - prepare: { tools: 'protoc,libsasl2' }
+          - run: make check-clippy
+
+      check-package-repositories:
+        extends: suite
+        modules: [rust]
+        env: { RUST_BACKTRACE: full, CARGO_TERM_COLOR: always, CARGO_INCREMENTAL: '0' }
+        # builds only vdev, which has no path dependencies: the workspace's manifests and lockfile, and vdev
+        inputs: [Cargo.toml, /Cargo.lock, /.cargo, /vdev]
+        toolchains: [rust]
+        github:
+          timeout-minutes: 45
+        steps:
+          - modules: all
+          - # refused: target/debug/vdev is untracked
+            trust_inputs: runs the vdev this step builds from /vdev
+            run: |
+              cargo build --locked --package vdev
+              target/debug/vdev release --help
+              if target/debug/vdev release repositories --help; then
+                echo 'Package repository commands must be disabled by default.' >&2
+                exit 1
+              fi
+              cargo build --locked --package vdev --features package-repositories
+              target/debug/vdev release repositories --help
+
+      test:
+        extends: [suite, rust]
+        modules: [rust]
+        image: ubuntu-24.04 # Vector runs these on its ubuntu-24.04-8core larger runners
+        github:
+          permissions: { contents: read, id-token: write }
+        steps:
+          - modules: all
+          - prepare: { tools: 'cargo-nextest,protoc,libsasl2' }
+          - run: make test FEATURES="default,component-validation-tests"
+
+      test-tls-providers:
+        extends: [suite, rust]
+        modules: [rust]
+        matrix:
+          name: [none, ring, aws-lc, ring-and-aws-lc]
+        env:
+          FEATURES: ${{ matrix.name == 'ring' && 'tls-ring' || matrix.name == 'aws-lc' && 'tls-aws-lc' || matrix.name == 'ring-and-aws-lc' && 'tls-ring,tls-aws-lc' || '' }}
+        steps:
+          - modules: all
+          - prepare: { tools: protoc }
+          - name: Run provider tests
+            run: cargo test --locked -p vector-core --no-default-features --features "${FEATURES}" --lib tls::tests
+          - name: Check that Ring is absent
+            # refused: a here-string
+            trust_inputs: greps cargo tree's output
+            if: ${{ matrix.name == 'aws-lc' }}
+            run: |
+              tree="$(cargo tree --locked -p vector-core --no-default-features --features "${FEATURES}" -e normal --target all --prefix none)"
+              if grep -E '^ring v' <<<"${tree}"; then
+                echo "Ring is in the normal dependency tree" >&2
+                exit 1
+              fi
+
+      check-scripts:
+        extends: suite
+        inputs: [/scripts, '*.sh', /Makefile, /vdev/Cargo.toml, /rust-toolchain.toml]
+        toolchains: none # rustup installs vdev (cargo binstall), which runs shellcheck: no crate is built
+        steps:
+          - prepare: { tools: 'rustup,vdev' }
+          - run: make check-scripts
+
+      check-events:
+        extends: suite
+        inputs: [/src, /lib, /Makefile, /vdev/Cargo.toml, /scripts/environment]
+        toolchains: [rust] # vdev, installed with cargo binstall, reads the source
+        steps:
+          - prepare: { tools: 'rustup,vdev' }
+          - run: make check-events
+
+      check-licenses:
+        extends: suite
+        inputs: [Cargo.toml, /LICENSE-3rdparty.csv, /license-tool.toml, /Makefile, /vdev/Cargo.toml, /scripts/environment]
+        toolchains: [rust] # dd-rust-license-tool reads Cargo.lock
+        steps:
+          - prepare: { tools: 'rustup,vdev,dd-rust-license-tool' }
+          - run: make check-licenses
+
+      check-docs:
+        extends: suite
+        inputs: [/website/cue, /website/Makefile, /docs/generated, /Makefile, /vdev/Cargo.toml, /scripts/environment]
+        toolchains: [rust] # vdev takes the VRL version from Cargo.lock
+        steps:
+          - prepare: { tools: 'rustup,vdev,cue' }
+          - run: make check-docs
+            # refused: the Makefile runs $(VDEV), which prepare.sh exports
+            trust_inputs: VDEV is the vdev that prepare.sh installs at its pinned version
+          - name: Check Cue website build
+            run: cd website && make cue-build
+
+      check-markdown:
+        extends: suite
+        inputs: ['*.md', /.markdownlint*, /Makefile, /vdev/Cargo.toml, /scripts/environment, /rust-toolchain.toml]
+        toolchains: none # rustup installs vdev, which runs markdownlint-cli2 from scripts/environment/npm-tools
+        steps:
+          - prepare: { tools: 'rustup,markdownlint-cli2' }
+          - run: make check-markdown
+
+      check-generated-docs:
+        extends: [suite, rust]
+        modules: [rust]
+        image: ubuntu-24.04 # Vector runs these on its ubuntu-24.04-8core larger runners
+        # make generate-docs runs website/Makefile's targets and writes into docs/generated and website/generated
+        inputs: [/website/cue, /website/Makefile, /website/generated, /docs/generated, /vdev]
+        steps:
+          - modules: all
+          - prepare: { tools: 'protoc,cue,prettier,libsasl2' }
+          - run: make check-generated-docs
+
+      test-vrl:
+        extends: [suite, rust]
+        modules: [rust]
+        image: ubuntu-24.04 # Vector runs these on its ubuntu-24.04-8core larger runners
+        inputs: [/website/cue]
+        steps:
+          - modules: all
+          - prepare: { tools: 'protoc,wasm-pack' }
+          - run: make test-vrl
+
+      build-vrl-playground:
+        extends: [suite, rust]
+        modules:
+          - rust: { targets: [wasm32-unknown-unknown] }
+        steps:
+          - modules: all
+          - prepare: { tools: wasm-pack }
+          - run: |
+              cd lib/vector-vrl/web-playground/
+              wasm-pack build --target web --out-dir public/pkg
