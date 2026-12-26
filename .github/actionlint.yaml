@@ -9,4 +9,4 @@ paths:
   # reads as a constant.
   .github/workflows/ci.yml:
     ignore:
-      - 'constant expression .* in condition'
+      - "constant expression .* in condition"
